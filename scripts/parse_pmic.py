@@ -594,6 +594,20 @@ def parse_regmap_style(macros, c_texts):
             "shift": shift,
         }
 
+    # Map SHIFT/SHFT macros to their field's MASK macro: some helpers (e.g.
+    # mt6370_pmu_reg_test_bit) take the shift instead of the mask.
+    shift_map = {}
+    for name in macros:
+        up = name.upper()
+        if "SHIFT" not in up and "SHFT" not in up:
+            continue
+        if name in reg_set:
+            continue
+        for cand in (name.replace("SHIFT", "MASK"), name.replace("SHFT", "MASK")):
+            if cand in mask_map:
+                shift_map[name] = cand
+                break
+
     # Association + access from regmap helper call sites.
     scan = strip_c_comments(all_c)
     fields = {r: {} for r in regs}
@@ -624,6 +638,10 @@ def parse_regmap_style(macros, c_texts):
                 elif ident in mask_map:
                     if ident not in found_mask:
                         found_mask.append(ident)
+                elif ident in shift_map:
+                    mk = shift_map[ident]
+                    if mk not in found_mask:
+                        found_mask.append(mk)
         return found_reg, found_mask, var
 
     def is_write_call(name):
