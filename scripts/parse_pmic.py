@@ -176,7 +176,7 @@ def safe_eval(expr, macros):
 # ---------------------------------------------------------------------------
 
 DEFINE_RE = re.compile(
-    r'^\s*#\s*define\s+([A-Za-z_]\w*)(\([^)]*\))?\s+(.*?)\s*$',
+    r'^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(\([^)]*\))?[ \t]+(.*?)[ \t]*$',
     re.MULTILINE,
 )
 HEX_RE = re.compile(r"0x[0-9A-Fa-f]+")
