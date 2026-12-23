@@ -1,222 +1,547 @@
 #!/usr/bin/env python3
 """
-MT6320 PMIC Register Map Parser
+MediaTek PMIC register-map parser.
 
-Reads upmu_hw.h and upmu_common.c, extracts register addresses,
-bitfield definitions, and access functions to produce a JSON register map.
+Reads upmu_hw.h and upmu_common.c, extracts register addresses, bitfield
+mask/shift definitions and read/write access functions, and emits JSON.
+
+Two source generations are supported:
+
+* plain style (mt6320/mt6323/mt6331/mt6397 ...):
+      #define CHR_CON0 ((UINT32)(PMIC_REG_BASE+0x0000))
+      pmic_read_interface((U32)(CHR_CON0), (&val), (U32)(MASK), (U32)(SHIFT))
+
+* banked 8-bit style (mt6329 / mt6575 / mt6577 ...):
+      BANK0_CHARGER = BANK0_CHR_CON0          (alias in pmic_mt6329_hw.h)
+      #define CHR_CON0_OFFSET 0x00            (block-relative offset)
+      pmic_read_interface((kal_uint8)(BANK0_CHARGER + CHR_CON0_OFFSET),
+                          (&val), (kal_uint8)(BANK_0_..._MASK), ...)
+      pmic_bank1_read_interface(...)
+
+Any extra *.h files next to upmu_hw.h (e.g. pmic_mt6329_hw.h holding the
+BANK0_/BANK1_ base addresses) are loaded automatically.
 """
 
+import ast
+import glob
+import json
+import os
 import re
 import sys
-import json
-from typing import Dict
 
-def parse_hw_header(content: str) -> tuple:
-    """
-    Parse upmu_hw.h content.
+TYPE_WORDS = frozenset("""
+u8 u16 u32 u64 s8 s16 s32 s64
+uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t
+uint8 uint16 uint32 uint64 int8 int16 int32 int64
+kal_uint8 kal_uint16 kal_uint32 kal_int8 kal_int16 kal_int32
+unsigned signed int char long short void const volatile
+ulong uint uchar bool size_t
+""".split())
+
+MASK_SUFFIX = "_MASK"
+SHIFT_SUFFIX = "_SHIFT"
+OFFSET_SUFFIX = "_OFFSET"
+
+
+class EvalError(Exception):
+    pass
+
+
+def parse_int(text):
+    """Parse a C integer literal: 0x.. hex, otherwise decimal (never octal)."""
+    text = text.strip()
+    if text.lower().startswith("0x"):
+        return int(text, 16)
+    return int(text, 10)
+
+
+def strip_c_casts(expr):
+    """Remove parenthesized C cast groups such as (U32), (kal_uint8) or
+    (unsigned int). Parenthesized expressions containing operators or
+    non-type identifiers are left untouched."""
+    group_re = re.compile(r"\(([^()]*)\)")
+    words_re = re.compile(r"[A-Za-z_]\w*")
+
+    def is_cast(inner):
+        words = words_re.findall(inner)
+        return bool(words) and all(w.lower() in TYPE_WORDS for w in words)
+
+    prev = None
+    while prev != expr:
+        prev = expr
+
+        def repl(match):
+            return " " if is_cast(match.group(1)) else match.group(0)
+
+        expr = group_re.sub(repl, expr)
+    return expr
+
+
+def expand_macros(expr, macros, max_passes=64):
+    """Replace known object-like macro names with parenthesized definitions.
+    Unknown identifiers are left in place for the evaluator to reject."""
+    name_re = re.compile(r"\b([A-Za-z_]\w*)\b")
+    for _ in range(max_passes):
+        new_expr = name_re.sub(
+            lambda m: " ( " + macros[m.group(1)] + " ) "
+            if m.group(1) in macros else m.group(0),
+            expr,
+        )
+        if new_expr == expr:
+            break
+        expr = new_expr
+    return expr
+
+
+def safe_eval(expr, macros):
+    """Expand macros, strip casts and evaluate a purely arithmetic C expr.
+    Returns an int or raises EvalError."""
+    expr = expand_macros(expr, macros)
+    expr = strip_c_casts(expr).strip()
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError as exc:
+        raise EvalError(str(exc))
+
+    def ev(node):
+        if isinstance(node, ast.Expression):
+            return ev(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, int):
+                raise EvalError("constant")
+            return node.value
+        if isinstance(node, ast.BinOp):
+            left, right = ev(node.left), ev(node.right)
+            op = node.op
+            if isinstance(op, ast.Add):
+                return left + right
+            if isinstance(op, ast.Sub):
+                return left - right
+            if isinstance(op, ast.Mult):
+                return left * right
+            if isinstance(op, ast.Div):
+                return left // right
+            if isinstance(op, ast.LShift):
+                return left << right
+            if isinstance(op, ast.RShift):
+                return left >> right
+            if isinstance(op, ast.BitOr):
+                return left | right
+            if isinstance(op, ast.BitAnd):
+                return left & right
+            if isinstance(op, ast.BitXor):
+                return left ^ right
+            raise EvalError("operator")
+        if isinstance(node, ast.UnaryOp):
+            value = ev(node.operand)
+            if isinstance(node.op, ast.USub):
+                return -value
+            if isinstance(node.op, ast.UAdd):
+                return +value
+            if isinstance(node.op, ast.Invert):
+                return ~value
+            raise EvalError("unary")
+        if isinstance(node, ast.Name):
+            raise EvalError("unresolved identifier: " + node.id)
+        raise EvalError("node: " + type(node).__name__)
+
+    return ev(tree)
+
+# ---------------------------------------------------------------------------
+# Header parsing
+# ---------------------------------------------------------------------------
+
+DEFINE_RE = re.compile(
+    r'^\s*#\s*define\s+([A-Za-z_]\w*)(\([^)]*\))?\s+(.*?)\s*$',
+    re.MULTILINE,
+)
+HEX_RE = re.compile(r"0x[0-9A-Fa-f]+")
+
+
+def clean_define_value(raw):
+    raw = re.sub(r"//.*$", "", raw)
+    raw = re.sub(r"/\*.*?\*/", "", raw, flags=re.DOTALL)
+    return raw.strip()
+
+
+def load_headers(hw_path):
+    """Load every *.h next to hw_path.
+
     Returns:
-        regs: dict { register_name: address_int }
-        field_defs: dict { field_name (base): {'mask': int, 'shift': int} }
+        macros:     name -> raw definition (all object-like macros)
+        field_defs: base name -> {"mask": int|None, "shift": int|None}
+        regs:       ordered dict register name -> evaluated address int
     """
-    regs = {}
+    hw_dir = os.path.dirname(os.path.abspath(hw_path))
+    paths = sorted(glob.glob(os.path.join(hw_dir, "*.h")))
+    abs_hw = os.path.abspath(hw_path)
+    if abs_hw not in [os.path.abspath(p) for p in paths]:
+        paths.insert(0, hw_path)
+
+    macros = {}
     field_defs = {}
+    candidates = []  # (name, value) in definition order
 
-    # 登録されたマクロとその数値を一時的に保持する辞書（ベースアドレス解決用）
-    macro_map = {}
-
-    # レジスタ定義: #define NAME VALUE (キャストやカッコ、末尾コメントを考慮して幅広くマッチ)
-    reg_pattern = re.compile(r'^\s*#define\s+([A-Z0-9_]+)\s+(.+?)\s*(?://.*)?$', re.MULTILINE)
-
-    for match in reg_pattern.finditer(content):
-        name = match.group(1)
-        value_str = match.group(2).strip()
-
-        # マスクやシフトの定義はここではスキップ
-        if '_MASK' in name or '_SHIFT' in name:
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                content = fh.read()
+        except OSError:
             continue
 
-        # 1) 値の文字列から16進数（0xXXXX）をすべて抽出して数値化
-        hex_values = [int(x, 16) for x in re.findall(r'0x[0-9A-Fa-f]+', value_str)]
+        for match in DEFINE_RE.finditer(content):
+            name = match.group(1)
+            funclike = match.group(2)
+            value = clean_define_value(match.group(3))
+            if funclike or value == "":
+                continue
 
-        # 2) 既に解析済みのマクロ（PMIC_REG_BASEなど）が値に含まれているか確認
-        base_val = 0
-        for m_name, m_val in macro_map.items():
-            if m_name in value_str:
-                base_val = m_val
+            macros[name] = value
+
+            if name.endswith(MASK_SUFFIX):
+                base = name[: -len(MASK_SUFFIX)]
+                entry = field_defs.setdefault(base, {"mask": None, "shift": None})
+                try:
+                    entry["mask"] = parse_int(value)
+                except ValueError:
+                    pass
+            elif name.endswith(SHIFT_SUFFIX):
+                base = name[: -len(SHIFT_SUFFIX)]
+                entry = field_defs.setdefault(base, {"mask": None, "shift": None})
+                try:
+                    entry["shift"] = parse_int(value)
+                except ValueError:
+                    pass
+            elif not name.endswith(OFFSET_SUFFIX) and HEX_RE.search(value):
+                # Register / address constant. Pure aliases (value is another
+                # macro with no literal) stay in macros for expansion but are
+                # not listed as standalone registers.
+                candidates.append((name, value))
+
+    regs = {}
+    for name, value in candidates:
+        try:
+            addr = safe_eval(value, macros)
+        except EvalError:
+            continue
+        if isinstance(addr, int):
+            regs[name] = addr
+
+    return macros, field_defs, regs
+
+
+# ---------------------------------------------------------------------------
+# C call extraction (balanced parentheses, top-level comma split)
+# ---------------------------------------------------------------------------
+
+CALL_START_RE = re.compile(r"\bpmic_[A-Za-z0-9_]*interface[A-Za-z0-9_]*\s*\(")
+
+
+def find_matching_paren(text, open_index):
+    depth = 0
+    quote = None
+    i = open_index
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def split_top_level_args(arg_str):
+    args = []
+    depth = 0
+    quote = None
+    current = []
+    for ch in arg_str:
+        if quote:
+            current.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            current.append(ch)
+        elif ch == "(":
+            depth += 1
+            current.append(ch)
+        elif ch == ")":
+            depth -= 1
+            current.append(ch)
+        elif ch == "," and depth == 0:
+            args.append("".join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+    tail = "".join(current).strip()
+    if tail or args:
+        args.append(tail)
+    return args
+
+
+def extract_calls(c_text):
+    calls = []
+    for match in CALL_START_RE.finditer(c_text):
+        open_paren = c_text.find("(", match.start())
+        close = find_matching_paren(c_text, open_paren)
+        if close == -1:
+            continue
+        fname = match.group(0)
+        fname = fname[: fname.rfind("(")].strip()
+        inner = c_text[open_paren + 1: close]
+        args = split_top_level_args(inner)
+        if len(args) < 4:
+            continue
+        lower = fname.lower()
+        calls.append({
+            "is_read": ("read" in lower) and ("config" not in lower) and ("write" not in lower),
+            "is_bank1": "bank1" in lower,
+            "fname": fname,
+            "args": args,
+        })
+    return calls
+
+# ---------------------------------------------------------------------------
+# Call processing: associate fields with registers / addresses
+# ---------------------------------------------------------------------------
+
+def reg_bank(name):
+    if name.startswith("BANK1_"):
+        return 1
+    if name.startswith("BANK0_"):
+        return 0
+    return None
+
+
+def process_calls(calls, macros, field_defs, regs):
+    addr_index = {}
+    for name, addr in regs.items():
+        addr_index.setdefault((reg_bank(name), addr), []).append(name)
+
+    access_map = {}   # target register name -> {field: {mask,shift,access}}
+    renames = {}      # header register name -> preferred display name
+    orphans = []      # (synth_name, addr, bank) for base+offset regs w/o header base
+
+    def handle(call, token):
+        args = call["args"]
+        reg_expr = strip_c_casts(args[0])
+        mask_expr = strip_c_casts(args[2])
+        shift_expr = strip_c_casts(args[3])
+
+        if call["is_bank1"] or "BANK1_" in reg_expr:
+            bank = 1
+        elif "BANK0_" in reg_expr:
+            bank = 0
+        else:
+            bank = None
+
+        words = re.findall(r"[A-Za-z_]\w*", reg_expr)
+        offset_word = next((w for w in words if w.endswith(OFFSET_SUFFIX)), None)
+        is_expression = (
+            offset_word is not None
+            or "+" in reg_expr
+            or "-" in reg_expr
+        )
+
+        try:
+            addr = safe_eval(reg_expr, macros)
+        except EvalError:
+            return  # unresolved: function parameter, pFlag->.., undefined macro
+
+        mask_name = None
+        for word in re.findall(r"[A-Za-z_]\w*", mask_expr):
+            if word.endswith(MASK_SUFFIX):
+                mask_name = word
                 break
+        if mask_name is None:
+            return  # literal/param mask: generic wrapper, not register-specific
+        field_base = mask_name[: -len(MASK_SUFFIX)]
 
-        # 3) ベースアドレスと抽出したオフセット値を足し合わせる
-        if hex_values:
-            actual_val = base_val + sum(hex_values)
-            regs[name] = actual_val
-            macro_map[name] = actual_val  # 次の行以降でマクロとして使われる可能性に備える
+        mask_val = field_defs.get(field_base, {}).get("mask")
+        shift_val = field_defs.get(field_base, {}).get("shift")
+        if mask_val is None:
+            try:
+                mask_val = safe_eval(mask_expr, macros)
+            except EvalError:
+                mask_val = None
+        if shift_val is None:
+            try:
+                shift_val = safe_eval(shift_expr, macros)
+            except EvalError:
+                shift_val = None
 
-    # Mask and shift definitions (従来通り)
-    mask_pattern = re.compile(r'^\s*#define\s+([A-Z0-9_]+)_MASK\s+(0x[0-9A-Fa-f]+)\s*$', re.MULTILINE)
-    shift_pattern = re.compile(r'^\s*#define\s+([A-Z0-9_]+)_SHIFT\s+(\d+)\s*$', re.MULTILINE)
-
-    # First collect masks
-    masks = {}
-    for match in mask_pattern.finditer(content):
-        base = match.group(1)
-        mask_val = int(match.group(2), 16)
-        masks[base] = mask_val
-
-    # Then collect shifts and combine
-    for match in shift_pattern.finditer(content):
-        base = match.group(1)
-        shift_val = int(match.group(2))
-        if base in masks:
-            field_defs[base] = {'mask': masks[base], 'shift': shift_val}
+        # Resolve which named register this call belongs to.
+        if is_expression:
+            offset_name = offset_word[: -len(OFFSET_SUFFIX)] if offset_word else None
+            candidates = addr_index.get((bank, addr), [])
+            if len(candidates) == 1:
+                target = candidates[0]
+                if offset_name:
+                    renames[target] = offset_name
+            elif len(candidates) > 1:
+                preferred = None
+                if offset_name:
+                    for cand in candidates:
+                        if cand == offset_name or cand.endswith(offset_name):
+                            preferred = cand
+                            break
+                target = preferred or candidates[0]
+                if offset_name:
+                    renames[target] = offset_name
+            else:
+                target = offset_name or f"REG_{addr:04X}"
+                orphans.append((target, addr, bank))
         else:
-            field_defs[base] = {'mask': None, 'shift': shift_val}
+            direct = next((w for w in words if w in regs), None)
+            if direct is not None:
+                target = direct
+            else:
+                candidates = addr_index.get((bank, addr), [])
+                if not candidates:
+                    return
+                target = candidates[0]
 
-    return regs, field_defs
-
-def parse_c_source(content: str, regs: Dict, field_defs: Dict) -> Dict:
-    """
-    Parse upmu_common.c content to find register accesses.
-    Returns:
-        access_map: dict { register_name: { field_name: {'mask': int, 'shift': int, 'access': str} } }
-    """
-    access_map = {}
-
-    # キャストの型（U32 や kal_uint32 など）を柔軟にマッチさせるための正規表現パーツ
-    # 例: (U32) や (kal_uint32) にマッチ
-    cast_pattern = r'\([\w\s]+\)'
-
-    # For read: pmic_read_interface( (型)(REG), (&val), (型)(MASK), (型)(SHIFT) )
-    read_pattern = re.compile(
-        r'pmic_read_interface\s*\(\s*' + cast_pattern + r'\s*\((\w+)\)\s*,\s*'
-        r'\(&\w+\)\s*,\s*'
-        + cast_pattern + r'\s*\((\w+)\)\s*,\s*'
-        + cast_pattern + r'\s*\((\w+)\)\s*\)',
-        re.DOTALL
-    )
-
-    # For write: pmic_config_interface( (型)(REG), (型)(val), (型)(MASK), (型)(SHIFT) )
-    write_pattern = re.compile(
-        r'pmic_config_interface\s*\(\s*' + cast_pattern + r'\s*\((\w+)\)\s*,\s*'
-        + cast_pattern + r'[^,]+,\s*'
-        + cast_pattern + r'\s*\((\w+)\)\s*,\s*'
-        + cast_pattern + r'\s*\((\w+)\)\s*\)',
-        re.DOTALL
-    )
-
-    # Process read accesses
-    for match in read_pattern.finditer(content):
-        reg_macro = match.group(1)
-        mask_macro = match.group(2)
-        shift_macro = match.group(3)
-
-        if reg_macro not in regs:
-            continue  # unknown register
-
-        # Derive field base name from mask macro (strip _MASK)
-        if mask_macro.endswith('_MASK'):
-            field_base = mask_macro[:-5]
+        reg_fields = access_map.setdefault(target, {})
+        info = reg_fields.get(field_base)
+        if info is None:
+            info = {"mask": mask_val, "shift": shift_val, "access": ""}
+            reg_fields[field_base] = info
         else:
-            field_base = mask_macro  # fallback
+            if info.get("mask") is None:
+                info["mask"] = mask_val
+            if info.get("shift") is None:
+                info["shift"] = shift_val
 
-        # Get numeric values from field_defs if available
-        mask_val = None
-        shift_val = None
-        if field_base in field_defs:
-            mask_val = field_defs[field_base].get('mask')
-            shift_val = field_defs[field_base].get('shift')
+        if token not in info["access"]:
+            info["access"] += token
 
-        reg_name = reg_macro
-        if reg_name not in access_map:
-            access_map[reg_name] = {}
-        field_info = access_map[reg_name].get(field_base, {'mask': mask_val, 'shift': shift_val, 'access': ''})
+    # Reads first, then writes, to preserve historical access ordering
+    # ("read", "write", "readwrite").
+    for call in calls:
+        if call["is_read"]:
+            handle(call, "read")
+    for call in calls:
+        if not call["is_read"]:
+            handle(call, "write")
 
-        # Update access type
-        if 'read' not in field_info['access']:
-            field_info['access'] += 'read'
-        access_map[reg_name][field_base] = field_info
+    return access_map, renames, orphans
 
-    # Process write accesses
-    for match in write_pattern.finditer(content):
-        reg_macro = match.group(1)
-        mask_macro = match.group(2)
-        shift_macro = match.group(3)
 
-        if reg_macro not in regs:
-            continue
+# ---------------------------------------------------------------------------
+# JSON output
+# ---------------------------------------------------------------------------
 
-        if mask_macro.endswith('_MASK'):
-            field_base = mask_macro[:-5]
-        else:
-            field_base = mask_macro
-
-        reg_name = reg_macro
-        if reg_name not in access_map:
-            access_map[reg_name] = {}
-        field_info = access_map[reg_name].get(field_base, {'mask': None, 'shift': None, 'access': ''})
-
-        if 'write' not in field_info['access']:
-            field_info['access'] += 'write'
-
-        # Update mask/shift if not already set
-        if field_info['mask'] is None and field_base in field_defs:
-            field_info['mask'] = field_defs[field_base].get('mask')
-            field_info['shift'] = field_defs[field_base].get('shift')
-        access_map[reg_name][field_base] = field_info
-
-    return access_map
-
-def build_register_map(regs: Dict, access_map: Dict) -> Dict:
-    """
-    Combine register addresses and field access information into final JSON structure.
-    """
-    result = {
-        "registers": {},
-        "summary": {
-            "total_registers": len(regs),
-            "total_fields": 0
+def format_fields(fields):
+    out = {}
+    for name, info in fields.items():
+        mask = info.get("mask")
+        shift = info.get("shift")
+        out[name] = {
+            "mask": f"0x{mask:X}" if mask is not None else "?",
+            "shift": shift if shift is not None else "?",
+            "access": info.get("access", ""),
         }
-    }
-    field_count = 0
-    for reg_name, addr in regs.items():
-        reg_entry = {
+    return out
+
+
+def build_register_map(regs, access_map, renames, orphans):
+    registers = {}
+    used_names = set()
+
+    def unique_name(name, addr, bank):
+        if name not in used_names:
+            used_names.add(name)
+            return name
+        suffix = f"_BANK{bank}_{addr:04X}" if bank is not None else f"_{addr:04X}"
+        candidate = f"{name}{suffix}"
+        i = 1
+        while candidate in used_names:
+            candidate = f"{name}{suffix}_{i}"
+            i += 1
+        used_names.add(candidate)
+        return candidate
+
+    def make_entry(addr, bank, fields):
+        entry = {
             "address": f"0x{addr:04X}",
-            "fields": {}
+            "fields": format_fields(fields),
         }
-        if reg_name in access_map:
-            for field_name, info in access_map[reg_name].items():
-                reg_entry["fields"][field_name] = {
-                    "mask": f"0x{info['mask']:X}" if info['mask'] is not None else "?",
-                    "shift": info['shift'] if info['shift'] is not None else "?",
-                    "access": info['access']
-                }
-                field_count += 1
-        result["registers"][reg_name] = reg_entry
+        if bank is not None:
+            entry = {"address": entry["address"], "bank": bank, "fields": entry["fields"]}
+        return entry
 
-    result["summary"]["total_fields"] = field_count
+    for name, addr in regs.items():
+        bank = reg_bank(name)
+        display = renames.get(name, name)
+        rname = unique_name(display, addr, bank)
+        registers[rname] = make_entry(addr, bank, access_map.get(name, {}))
+
+    for synth, addr, bank in orphans:
+        rname = unique_name(synth, addr, bank)
+        registers[rname] = make_entry(addr, bank, access_map.get(synth, {}))
+
+    total_fields = sum(len(e["fields"]) for e in registers.values())
+
+    all_addrs = list(regs.values()) + [addr for (_n, addr, _b) in orphans]
+    odd_addresses = any(a % 2 for a in all_addrs)
+
+    max_msb = 0
+    for fields in access_map.values():
+        for info in fields.values():
+            mask = info.get("mask")
+            shift = info.get("shift")
+            if isinstance(mask, int) and isinstance(shift, int) and mask:
+                max_msb = max(max_msb, shift + mask.bit_length() - 1)
+
+    # Byte-addressed banked PMICs (mt6329) are 8-bit; the classic PMICs are 16-bit.
+    bits = 8 if (odd_addresses and max_msb < 8) else 16
+
+    result = {
+        "registers": registers,
+        "summary": {
+            "total_registers": len(registers),
+            "total_fields": total_fields,
+        },
+    }
+    if bits != 16:
+        result["bits"] = bits
     return result
+
 
 def main():
     if len(sys.argv) != 3:
-        print("Usage: python parse_pmic.py upmu_hw.h upmu_common.c")
+        print("Usage: parse_pmic.py <upmu_hw.h> <upmu_common.c>", file=sys.stderr)
         sys.exit(1)
 
-    hw_file = sys.argv[1]
-    c_file = sys.argv[2]
-
+    hw_path, c_path = sys.argv[1], sys.argv[2]
     try:
-        with open(hw_file, 'r', encoding='utf-8', errors='ignore') as f:
-            hw_content = f.read()
-        with open(c_file, 'r', encoding='utf-8', errors='ignore') as f:
-            c_content = f.read()
-    except Exception as e:
-        print(f"Error reading files: {e}")
+        with open(c_path, "r", encoding="utf-8", errors="ignore") as fh:
+            c_content = fh.read()
+    except OSError as exc:
+        print(f"Error reading files: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    regs, field_defs = parse_hw_header(hw_content)
-    access_map = parse_c_source(c_content, regs, field_defs)
-    register_map = build_register_map(regs, access_map)
+    macros, field_defs, regs = load_headers(hw_path)
+    calls = extract_calls(c_content)
+    access_map, renames, orphans = process_calls(calls, macros, field_defs, regs)
+    register_map = build_register_map(regs, access_map, renames, orphans)
 
     print(json.dumps(register_map, indent=2))
+
 
 if __name__ == "__main__":
     main()

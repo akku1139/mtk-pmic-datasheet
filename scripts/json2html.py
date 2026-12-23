@@ -100,11 +100,11 @@ def build_bitmap(fields, bits=16):
     # segements now ordered LSB to MSB. For display (MSB to LSB) we need reverse order.
     return bit_fields, segments
 
-def generate_html_for_register(reg_name, reg_info):
+def generate_html_for_register(reg_name, reg_info, bits=16):
     """Generate HTML table for a single register."""
     addr = reg_info.get('address', '?')
+    bank = reg_info.get('bank')
     fields = reg_info.get('fields', {})
-    bits = 16  # assume 16-bit registers
     bit_fields, segments = build_bitmap(fields, bits)
 
     # Build table rows
@@ -142,7 +142,10 @@ def generate_html_for_register(reg_name, reg_info):
     reset_row = f'<tr class="field-reset-row"><th class="field-label">Reset</th>{"".join(reset_cells)}</tr>'
 
     # Build register description block
-    reg_desc = f"<span class='reg-addr'>Address: {addr}</span>"
+    addr_text = f"Address: {addr}"
+    if bank is not None:
+        addr_text += f" (BANK{bank})"
+    reg_desc = f"<span class='reg-addr'>{addr_text}</span>"
     # optionally add description if available (none in JSON)
     title = f"""
     <div class="register-title" id="reg-{html.escape(reg_name)}">
@@ -163,14 +166,18 @@ def generate_html_for_register(reg_name, reg_info):
     """
     return table
 
-def generate_html(register_map):
+def generate_html(register_map, name):
     """Full HTML page."""
-    name = os.path.splitext(os.path.basename(sys.argv[1]))[0].upper()
     regs = register_map.get('registers', {})
     summary = register_map.get('summary', {})
+    bits = register_map.get('bits', 16)
     tables = []
-    for reg_name, reg_info in sorted(regs.items(), key=lambda x: int(x[1]['address'], 16)):
-        tables.append(generate_html_for_register(reg_name, reg_info))
+    def sort_key(item):
+        info = item[1]
+        b = info.get('bank')
+        return (b if b is not None else 0, int(info['address'], 16))
+    for reg_name, reg_info in sorted(regs.items(), key=sort_key):
+        tables.append(generate_html_for_register(reg_name, reg_info, bits))
 
     full = f"""<!DOCTYPE html>
 <html>
@@ -205,7 +212,8 @@ def main():
         print(f"Error: {e}")
         sys.exit(1)
 
-    html_output = generate_html(data)
+    name = os.path.splitext(os.path.basename(json_file))[0].upper()
+    html_output = generate_html(data, name)
     print(html_output)
 
 if __name__ == '__main__':
