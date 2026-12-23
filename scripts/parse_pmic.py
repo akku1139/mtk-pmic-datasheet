@@ -191,6 +191,12 @@ def load_headers(hw_path):
         except OSError:
             continue
 
+        # C preprocessor translation phase 2: a trailing backslash splices
+        # a continued macro onto one logical line. Newer PMIC headers write
+        # FOO_ADDR as "#define FOO_ADDR \\\n    REGISTER"; without joining,
+        # the value parses as empty. Files without continuations are unchanged.
+        content = re.sub(r"\\\r?\n", "", content)
+
         for match in DEFINE_RE.finditer(content):
             name = match.group(1)
             funclike = match.group(2)
