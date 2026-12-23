@@ -41,6 +41,7 @@ ulong uint uchar bool size_t
 MASK_SUFFIX = "_MASK"
 SHIFT_SUFFIX = "_SHIFT"
 OFFSET_SUFFIX = "_OFFSET"
+ADDR_SUFFIX = "_ADDR"
 
 
 class EvalError(Exception):
@@ -181,6 +182,7 @@ def load_headers(hw_path):
     macros = {}
     field_defs = {}
     candidates = []  # (name, value) in definition order
+    field_addr_raw = {}  # field base name -> register expression (newer ADDR style)
 
     for path in paths:
         try:
@@ -212,6 +214,13 @@ def load_headers(hw_path):
                     entry["shift"] = parse_int(value)
                 except ValueError:
                     pass
+            elif name.endswith(ADDR_SUFFIX) and not HEX_RE.search(value):
+                # Newer table-driven style: FIELD_ADDR names the register
+                # macro that contains FIELD (e.g. PMIC_RG_X_ADDR -> REG_CON0).
+                # A literal *_ADDR value (e.g. I2C slave address 0xC0) is an
+                # address constant, not a field pointer, and falls through to
+                # the register-candidate branch below.
+                field_addr_raw[name[: -len(ADDR_SUFFIX)]] = value
             elif not name.endswith(OFFSET_SUFFIX) and HEX_RE.search(value):
                 # Register / address constant. Pure aliases (value is another
                 # macro with no literal) stay in macros for expansion but are
@@ -227,7 +236,25 @@ def load_headers(hw_path):
         if isinstance(addr, int):
             regs[name] = addr
 
-    return macros, field_defs, regs
+    # Newer PMICs associate fields to registers through FIELD_ADDR macros
+    # rather than through read/write call sites. R/W access is not encoded in
+    # that table, so it is left unknown ("?"); only the bit layout is taken.
+    header_fields = {}
+    for fbase, reg_expr in field_addr_raw.items():
+        if fbase not in field_defs:
+            continue
+        words = re.findall(r"[A-Za-z_]\w*", strip_c_casts(reg_expr))
+        reg_name = next((w for w in words if w in regs), None)
+        if reg_name is None:
+            continue
+        info = field_defs[fbase]
+        header_fields.setdefault(reg_name, {})[fbase] = {
+            "mask": info.get("mask"),
+            "shift": info.get("shift"),
+            "access": "?",
+        }
+
+    return macros, field_defs, regs, header_fields
 
 
 # ---------------------------------------------------------------------------
@@ -535,9 +562,18 @@ def main():
         print(f"Error reading files: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    macros, field_defs, regs = load_headers(hw_path)
+    macros, field_defs, regs, header_fields = load_headers(hw_path)
     calls = extract_calls(c_content)
     access_map, renames, orphans = process_calls(calls, macros, field_defs, regs)
+
+    # Merge header-driven fields (newer PMIC_ENTRY/ADDR style). They carry
+    # unknown access; never override fields derived from real C call sites.
+    for reg_name, fields in header_fields.items():
+        target = access_map.setdefault(reg_name, {})
+        for fbase, info in fields.items():
+            if fbase not in target:
+                target[fbase] = info
+
     register_map = build_register_map(regs, access_map, renames, orphans)
 
     print(json.dumps(register_map, indent=2))
