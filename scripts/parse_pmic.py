@@ -526,7 +526,7 @@ def strip_c_comments(text):
 
 def model_prefix(names):
     for name in names:
-        m = re.match(r"(MT\d+[A-Z]?)", name)
+        m = re.match(r"((?:MT|RT)\d+[A-Z]?)", name)
         if m:
             return m.group(1)
     return ""
