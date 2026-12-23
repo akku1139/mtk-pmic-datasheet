@@ -59,29 +59,9 @@ $(ASSET_DIST_DIR)/%: $(ASSET_DIR)/% | $(ASSET_DIST_DIR)
 
 # Generate index.html
 # Depends on the list of HTML_TARGETS so it rebuilds if any new PMIC is added/removed
-$(INDEX_TARGET): $(HTML_TARGETS) | $(DIST_DIR)
+$(INDEX_TARGET): $(HTML_TARGETS) $(SCRIPT_DIR)/gen_index.py | $(DIST_DIR)
 	@echo "Generating $@"
-	@echo '<!DOCTYPE html>' > "$@"
-	@echo '<html>' >> "$@"
-	@echo '<head><meta charset="UTF-8"><title>PMIC Register Maps</title>' >> "$@"
-	@echo '<style>' >> "$@"
-	@echo 'body { font-family: sans-serif; margin: 20px; background: #f5f5f5; }' >> "$@"
-	@echo 'h1 { color: #2c3e50; }' >> "$@"
-	@echo 'ul { list-style: none; padding: 0; }' >> "$@"
-	@echo 'li { margin: 8px 0; }' >> "$@"
-	@echo 'a { text-decoration: none; color: #2980b9; font-size: 1.1em; }' >> "$@"
-	@echo 'a:hover { text-decoration: underline; }' >> "$@"
-	@echo '</style>' >> "$@"
-	@echo '<meta name="google-site-verification" content="TKJgON1eEKtLb3MaznFUpSRAGmv8QItV_txWuY6VO7M" />' >> "$@"
-	@echo '</head><body>' >> "$@"
-	@echo '<h1>MediaTek PMIC Register Maps</h1>' >> "$@"
-	@echo '<ul>' >> "$@"
-	@for pmic in $(VALID_PMICS); do \
-		echo '<li><a href="regmap/'$$pmic'.html">'$$pmic'</a></li>' >> "$@"; \
-	done
-	@echo '</ul>' >> "$@"
-	@echo '<p><a href="https://github.com/akku1139/mtk-pmic-datasheet/">Check on GitHub</a></p>' >> "$@"
-	@echo '</body></html>' >> "$@"
+	@$(SCRIPT_DIR)/gen_index.py $(VALID_PMICS) > "$@"
 
 # Clean: remove all generated files and index
 clean:
