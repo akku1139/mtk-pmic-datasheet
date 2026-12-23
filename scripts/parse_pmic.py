@@ -94,9 +94,32 @@ def expand_macros(expr, macros, max_passes=64):
     return expr
 
 
+def translate_bitops(expr):
+    """Rewrite Linux BIT(n) / GENMASK(h,l) helpers into arithmetic so the
+    AST evaluator (which rejects function calls) can compute mask values."""
+    gm = re.compile(r"\bGENMASK(?:_ULL)?\s*\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*\)")
+    while True:
+        new_expr = gm.sub(
+            lambda m: "((((1 << ((%s) - (%s) + 1)) - 1) << (%s)))"
+            % (m.group(1), m.group(2), m.group(2)),
+            expr,
+        )
+        if new_expr == expr:
+            break
+        expr = new_expr
+    bit = re.compile(r"\b_?BIT(?:_ULL)?\s*\(\s*([^()]+?)\s*\)")
+    while True:
+        new_expr = bit.sub(lambda m: "(1 << ((%s)))" % m.group(1), expr)
+        if new_expr == expr:
+            break
+        expr = new_expr
+    return expr
+
+
 def safe_eval(expr, macros):
     """Expand macros, strip casts and evaluate a purely arithmetic C expr.
     Returns an int or raises EvalError."""
+    expr = translate_bitops(expr)
     expr = expand_macros(expr, macros)
     expr = strip_c_casts(expr).strip()
     try:
@@ -478,6 +501,272 @@ def process_calls(calls, macros, field_defs, regs):
 # JSON output
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Third-generation (regmap / Richtek-style helper) PMIC drivers
+# (MT6360 / MT6370 generation): registers from RT_REG_DECL tables, fields
+# from MASK/SHIFT macros, association/access from the regmap helper calls.
+# ---------------------------------------------------------------------------
+
+_REG_DECL_RE = re.compile(r"RT_REG_DECL\s*\(\s*([A-Za-z_]\w*)")
+_HELPER_CALL_RE = re.compile(
+    r"\b((?:mt\d+[a-z0-9_]*|rt\d+[a-z0-9_]*|regmap)"
+    r"_(?:reg_)?(?:update_bits|set_bits|clr_bits|test_bit|set_bit|clr_bit|read|write))\s*\("
+)
+_TERNARY_HELPER_RE = re.compile(
+    r"\(\s*[^;{}()?]*?\?\s*([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)\s*\)\s*\("
+)
+_I2C_CALL_RE = re.compile(r"\b(i2c_smbus_(?:write|read)[a-z_]*)\s*\(")
+
+
+def strip_c_comments(text):
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def model_prefix(names):
+    for name in names:
+        m = re.match(r"(MT\d+[A-Z]?)", name)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def derive_field_name(name, prefix):
+    rest = name
+    if prefix and rest.startswith(prefix + "_"):
+        rest = rest[len(prefix) + 1:]
+    if rest.startswith("MASK_"):
+        return rest[len("MASK_"):]
+    if "_MASK_" in rest:
+        return rest.split("_MASK_", 1)[1]
+    if rest.endswith("_MASK"):
+        return rest[: -len("_MASK")]
+    if rest.endswith("MASK"):
+        return rest[: -len("MASK")]
+    return rest
+
+
+def parse_regmap_style(macros, c_texts):
+    """Parse Richtek/regmap-style PMIC sources.
+
+    Returns (regs, banks, fields) or (None, None, None) if the sources are
+    not this generation (no RT_REG_DECL tables).
+    """
+    all_c = "\n".join(c_texts)
+    reg_decl_names = _REG_DECL_RE.findall(all_c)
+    if not reg_decl_names:
+        return None, None, None
+
+    regs = {}
+    for name in reg_decl_names:
+        if name in regs or name not in macros:
+            continue
+        try:
+            addr = safe_eval(macros[name], macros)
+        except EvalError:
+            continue
+        if isinstance(addr, int) and addr >= 0:
+            regs[name] = addr
+    if not regs:
+        return None, None, None
+    reg_set = set(regs)
+    prefix = model_prefix(list(regs))
+
+    # Field masks: header macros whose name contains MASK (excluding registers).
+    mask_map = {}
+    for name, raw in macros.items():
+        if name in reg_set or "MASK" not in name.upper():
+            continue
+        try:
+            mask = safe_eval(raw, macros)
+        except EvalError:
+            continue
+        if not isinstance(mask, int) or mask <= 0 or mask > 0xFFFFFFFF:
+            continue
+        # These masks are already shifted to their bit position; normalize to
+        # an unshifted width mask plus the lsb shift (the convention json2html
+        # and the gen2 masks use: bits [shift .. shift+width-1]).
+        shift = (mask & -mask).bit_length() - 1
+        mask_map[name] = {
+            "field": derive_field_name(name, prefix),
+            "mask": mask >> shift,
+            "shift": shift,
+        }
+
+    # Association + access from regmap helper call sites.
+    scan = strip_c_comments(all_c)
+    fields = {r: {} for r in regs}
+
+    def add(reg, mask_macro, op):
+        entry = mask_map.get(mask_macro)
+        if entry is None:
+            return
+        fld = fields.setdefault(reg, {}).setdefault(
+            entry["field"],
+            {"mask": entry["mask"], "shift": entry["shift"], "access": ""},
+        )
+        s = fld["access"]
+        has_read = ("read" in s) or (op == "read")
+        has_write = ("write" in s) or (op == "write")
+        fld["access"] = ("read" if has_read else "") + ("write" if has_write else "")
+
+    def classify_args(args):
+        found_reg, found_mask, var = [], [], None
+        for arg in args:
+            mm = re.match(r"^\s*&\s*([A-Za-z_]\w*)\s*$", arg)
+            if mm and var is None:
+                var = mm.group(1)
+            for ident in re.findall(r"[A-Za-z_]\w*", arg):
+                if ident in reg_set:
+                    if ident not in found_reg:
+                        found_reg.append(ident)
+                elif ident in mask_map:
+                    if ident not in found_mask:
+                        found_mask.append(ident)
+        return found_reg, found_mask, var
+
+    def is_write_call(name):
+        low = name.lower()
+        return any(k in low for k in (
+            "update_bits", "set_bits", "clr_bits", "set_bit", "clr_bit", "write"))
+
+    def is_read_call(name):
+        low = name.lower()
+        if is_write_call(name):
+            return False
+        return any(k in low for k in ("read", "test_bit"))
+
+    def handle_call(fname, open_idx, lookback, op_override):
+        close = find_matching_paren(scan, open_idx)
+        if close == -1:
+            return
+        args = split_top_level_args(scan[open_idx + 1:close])
+        found_reg, found_mask, var = classify_args(args)
+        if len(found_reg) != 1:
+            return
+        reg = found_reg[0]
+        if found_mask:
+            if op_override is not None:
+                op = op_override
+            elif is_write_call(fname):
+                op = "write"
+            elif is_read_call(fname):
+                op = "read"
+            else:
+                op = "write"
+            for mk in found_mask:
+                add(reg, mk, op)
+            return
+        if op_override is None and is_read_call(fname):
+            # reg_read(dev, REG, &var) or var = reg_read(dev, REG), followed
+            # by (var & MASK); also reg_read(...) & MASK directly.
+            if var is None:
+                pre = scan[max(0, lookback - 120): lookback]
+                am = re.search(r"([A-Za-z_]\w*)\s*=\s*$", pre)
+                if am:
+                    var = am.group(1)
+            window = scan[close: close + 800]
+            if var is not None:
+                for mm in re.finditer(
+                    r"\b" + re.escape(var) + r"\b\s*[&|]\s*~?\s*\(*\s*([A-Za-z_]\w*)",
+                    window,
+                ):
+                    if mm.group(1) in mask_map:
+                        add(reg, mm.group(1), "read")
+                for mm in re.finditer(
+                    r"~?\s*\(*\s*([A-Za-z_]\w*)\s*\)*\s*[&|]\s*\b" + re.escape(var) + r"\b",
+                    window,
+                ):
+                    if mm.group(1) in mask_map:
+                        add(reg, mm.group(1), "read")
+            else:
+                mm = re.match(r"\s*[&|]\s*~?\s*\(*\s*([A-Za-z_]\w*)", window)
+                if mm and mm.group(1) in mask_map:
+                    add(reg, mm.group(1), "read")
+
+    def handle_i2c(fname, open_idx, lookback):
+        # Manual read-modify-write via i2c_smbus_*: data |=/~=& MASK then
+        # i2c_smbus_{write,read}_*(..., REG, len, ...&data...).
+        close = find_matching_paren(scan, open_idx)
+        if close == -1:
+            return
+        args = split_top_level_args(scan[open_idx + 1:close])
+        found_reg, found_mask, var = classify_args(args)
+        if len(found_reg) != 1:
+            return
+        reg = found_reg[0]
+        low = fname.lower()
+        op = "write" if "write" in low else ("read" if "read" in low else None)
+        if op is None:
+            return
+        if found_mask:
+            for mk in found_mask:
+                add(reg, mk, op)
+            return
+        if var is not None:
+            window = scan[max(0, lookback - 600): close + 120]
+            for mm in re.finditer(
+                r"\b" + re.escape(var) + r"\b\s*(?:\|=|&=)\s*~?\(*\s*([A-Za-z_]\w*)",
+                window,
+            ):
+                if mm.group(1) in mask_map:
+                    add(reg, mm.group(1), op)
+            for mm in re.finditer(
+                r"\b" + re.escape(var) + r"\b\s*[&|]\s*~?\s*\(*\s*([A-Za-z_]\w*)",
+                window,
+            ):
+                if mm.group(1) in mask_map:
+                    add(reg, mm.group(1), op)
+
+    for m in _HELPER_CALL_RE.finditer(scan):
+        handle_call(m.group(1), scan.find("(", m.start()), m.start(), None)
+    for m in _TERNARY_HELPER_RE.finditer(scan):
+        g1, g2 = m.group(1), m.group(2)
+        if is_write_call(g1) or is_write_call(g2):
+            op = "write"
+        elif is_read_call(g1) or is_read_call(g2):
+            op = "read"
+        else:
+            op = "write"
+        handle_call(None, m.end() - 1, m.start(), op)
+    for m in _I2C_CALL_RE.finditer(scan):
+        handle_i2c(m.group(1), scan.find("(", m.start()), m.start())
+
+    # Domain banks when multiple register sub-domains overlap addresses
+    # (e.g. MT6360 PMU / PMIC / LDO sub-slaves each start at 0x00).
+    banks = {}
+    domains = []
+    def _domain(name):
+        if prefix and name.startswith(prefix + "_"):
+            rest = name[len(prefix) + 1:]
+        else:
+            rest = name
+        return rest.split("_", 1)[0] if rest else ""
+
+    for name in regs:
+        dom = _domain(name)
+        if dom not in domains:
+            domains.append(dom)
+    if len(domains) > 1:
+        for idx, dom in enumerate(domains):
+            for name in regs:
+                if _domain(name) == dom:
+                    banks[name] = idx
+
+    return regs, banks, fields
+
+
+def discover_c_files(c_path):
+    """Return the given .c plus every other *.c in the same directory."""
+    c_dir = os.path.dirname(os.path.abspath(c_path))
+    files = sorted(glob.glob(os.path.join(c_dir, "*.c")))
+    abs_c = os.path.abspath(c_path)
+    if abs_c not in [os.path.abspath(p) for p in files]:
+        files.insert(0, c_path)
+    return files
+
+
 def format_fields(fields):
     out = {}
     for name, info in fields.items():
@@ -491,7 +780,7 @@ def format_fields(fields):
     return out
 
 
-def build_register_map(regs, access_map, renames, orphans):
+def build_register_map(regs, access_map, renames, orphans, banks=None):
     registers = {}
     used_names = set()
 
@@ -518,7 +807,7 @@ def build_register_map(regs, access_map, renames, orphans):
         return entry
 
     for name, addr in regs.items():
-        bank = reg_bank(name)
+        bank = banks.get(name) if banks is not None else reg_bank(name)
         display = renames.get(name, name)
         rname = unique_name(display, addr, bank)
         registers[rname] = make_entry(addr, bank, access_map.get(name, {}))
@@ -561,12 +850,17 @@ def main():
         sys.exit(1)
 
     hw_path, c_path = sys.argv[1], sys.argv[2]
-    try:
-        with open(c_path, "r", encoding="utf-8", errors="ignore") as fh:
-            c_content = fh.read()
-    except OSError as exc:
-        print(f"Error reading files: {exc}", file=sys.stderr)
+    c_texts = []
+    for path in discover_c_files(c_path):
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                c_texts.append(fh.read())
+        except OSError:
+            continue
+    if not c_texts:
+        print("Error reading files", file=sys.stderr)
         sys.exit(1)
+    c_content = "\n".join(c_texts)
 
     macros, field_defs, regs, header_fields = load_headers(hw_path)
     calls = extract_calls(c_content)
@@ -580,7 +874,18 @@ def main():
             if fbase not in target:
                 target[fbase] = info
 
-    register_map = build_register_map(regs, access_map, renames, orphans)
+    # Third generation (regmap/Richtek helper drivers): overrides the
+    # header-candidate register set when RT_REG_DECL tables are present.
+    banks = None
+    gen3_regs, gen3_banks, gen3_fields = parse_regmap_style(macros, c_texts)
+    if gen3_regs:
+        regs = gen3_regs
+        access_map = gen3_fields
+        renames = {}
+        orphans = []
+        banks = gen3_banks
+
+    register_map = build_register_map(regs, access_map, renames, orphans, banks)
 
     print(json.dumps(register_map, indent=2))
 
