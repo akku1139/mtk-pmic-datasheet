@@ -1,0 +1,3 @@
+{
+  "CHR_CON3.PMIC_RG_VBAT_CV_VTH": "Revision-locked in kernel C: upmu_set_rg_vbat_cv_vth() checks g_pmic_cid == 0x1020 (MT6320) and refuses values 0x01..0x0C, resetting the field to 0x0 (see upmu_common.c). Such runtime chip-revision checks are not derivable from the register tables."
+}
