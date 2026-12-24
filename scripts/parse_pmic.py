@@ -206,6 +206,7 @@ def load_headers(hw_path):
     field_defs = {}
     candidates = []  # (name, value) in definition order
     field_addr_raw = {}  # field base name -> register expression (newer ADDR style)
+    literal_addr_raw = []  # (name, base, value) for "_ADDR <literal int>" defines
 
     for path in paths:
         try:
@@ -235,26 +236,58 @@ def load_headers(hw_path):
                 try:
                     entry["mask"] = parse_int(value)
                 except ValueError:
-                    pass
+                    try:
+                        entry["mask"] = safe_eval(value, macros)
+                    except EvalError:
+                        pass
             elif name.endswith(SHIFT_SUFFIX):
                 base = name[: -len(SHIFT_SUFFIX)]
                 entry = field_defs.setdefault(base, {"mask": None, "shift": None})
                 try:
                     entry["shift"] = parse_int(value)
                 except ValueError:
-                    pass
-            elif name.endswith(ADDR_SUFFIX) and not HEX_RE.search(value):
-                # Newer table-driven style: FIELD_ADDR names the register
-                # macro that contains FIELD (e.g. PMIC_RG_X_ADDR -> REG_CON0).
-                # A literal *_ADDR value (e.g. I2C slave address 0xC0) is an
-                # address constant, not a field pointer, and falls through to
-                # the register-candidate branch below.
-                field_addr_raw[name[: -len(ADDR_SUFFIX)]] = value
+                    try:
+                        entry["shift"] = safe_eval(value, macros)
+                    except EvalError:
+                        pass
+            elif name.endswith(ADDR_SUFFIX):
+                base = name[: -len(ADDR_SUFFIX)]
+                if HEX_RE.search(value):
+                    # Mainline / vendor register header: FIELD_ADDR is the
+                    # literal register address (e.g. FIELD_ADDR 0x240). It is
+                    # only a field if FIELD also has a MASK or SHIFT (checked
+                    # after all headers); otherwise it is an ordinary address
+                    # constant (e.g. the I2C slave address 0xC0).
+                    literal_addr_raw.append((name, base, value))
+                    candidates.append((name, value))  # tentative; dropped if field
+                else:
+                    # Pointer style: FIELD_ADDR names the register macro that
+                    # contains FIELD (e.g. PMIC_RG_X_ADDR -> REG_CON0).
+                    field_addr_raw[base] = value
             elif not name.endswith(OFFSET_SUFFIX) and HEX_RE.search(value):
                 # Register / address constant. Pure aliases (value is another
                 # macro with no literal) stay in macros for expansion but are
                 # not listed as standalone registers.
                 candidates.append((name, value))
+
+    # Literal-address *_ADDR defines are field pointers only when the base
+    # also has a MASK or SHIFT; otherwise keep them as ordinary address
+    # constants / registers (e.g. PMIC_SLAVE_ADDR).
+    literal_addr = {}
+    literal_field_names = set()
+    for name, base, value in literal_addr_raw:
+        if base not in field_defs:
+            continue  # not a field: keep the tentative candidate in order
+        literal_field_names.add(name)
+        try:
+            literal_addr[base] = parse_int(value)
+        except ValueError:
+            try:
+                literal_addr[base] = safe_eval(value, macros)
+            except EvalError:
+                pass
+    if literal_field_names:
+        candidates = [(n, v) for (n, v) in candidates if n not in literal_field_names]
 
     regs = {}
     for name, value in candidates:
@@ -283,7 +316,7 @@ def load_headers(hw_path):
             "access": "?",
         }
 
-    return macros, field_defs, regs, header_fields
+    return macros, field_defs, regs, header_fields, literal_addr
 
 
 # ---------------------------------------------------------------------------
@@ -544,6 +577,20 @@ def derive_field_name(name, prefix):
         return rest[: -len("_MASK")]
     if rest.endswith("MASK"):
         return rest[: -len("MASK")]
+    return rest
+
+
+def table_field_name(base, prefix):
+    """Field name for mainline literal-ADDR tables: strip the model prefix and
+    an optional PMIC_ / RG_ qualifier (e.g. MT6373_PMIC_RG_BUCK_VBUCK0_EN ->
+    BUCK_VBUCK0_EN)."""
+    rest = base
+    if prefix and rest.startswith(prefix + "_"):
+        rest = rest[len(prefix) + 1:]
+    if rest.startswith("PMIC_"):
+        rest = rest[len("PMIC_"):]
+    if rest.startswith("RG_"):
+        rest = rest[len("RG_"):]
     return rest
 
 
@@ -880,7 +927,7 @@ def main():
         sys.exit(1)
     c_content = "\n".join(c_texts)
 
-    macros, field_defs, regs, header_fields = load_headers(hw_path)
+    macros, field_defs, regs, header_fields, literal_addr = load_headers(hw_path)
     calls = extract_calls(c_content)
     access_map, renames, orphans = process_calls(calls, macros, field_defs, regs)
 
@@ -902,6 +949,43 @@ def main():
         renames = {}
         orphans = []
         banks = gen3_banks
+
+    # Mainline / vendor "literal-ADDR" field tables (MT6359P, MT6363/68/69/73):
+    # FIELD_ADDR is a literal register address with MASK (value field) or
+    # SHIFT (single-bit field). R/W is not encoded -> '?'. Field addresses
+    # without a named register become synthetic REG_0xNNNN orphans.
+    if literal_addr:
+        prefix = model_prefix(list(regs) + list(literal_addr))
+        literal_fields = {}
+        for base, addr in literal_addr.items():
+            fd = field_defs.get(base, {})
+            mask = fd.get("mask")
+            shift = fd.get("shift")
+            if mask is None and shift is None:
+                continue
+            if mask is None:
+                mask = 1  # single-bit field: SHIFT is the bit number
+            elif shift is None:
+                lsb = (mask & -mask).bit_length() - 1
+                shift = lsb
+                mask = mask >> lsb
+            literal_fields.setdefault(addr, {})[table_field_name(base, prefix)] = {
+                "mask": mask,
+                "shift": shift,
+                "access": "?",
+            }
+        addr_to_name = {}
+        for rname, raddr in regs.items():
+            addr_to_name.setdefault(raddr, rname)
+        for addr, flds in literal_fields.items():
+            if addr in addr_to_name:
+                target = access_map.setdefault(addr_to_name[addr], {})
+                for fn, fi in flds.items():
+                    target.setdefault(fn, fi)
+            else:
+                synth = ("%s_REG_0x%04X" % (prefix, addr)) if prefix else ("REG_0x%04X" % addr)
+                access_map.setdefault(synth, {}).update(flds)
+                orphans.append((synth, addr, None))
 
     register_map = build_register_map(regs, access_map, renames, orphans, banks)
 
