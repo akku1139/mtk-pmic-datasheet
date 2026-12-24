@@ -1321,6 +1321,13 @@ def main():
     # without a named register become synthetic REG_0xNNNN orphans.
     if literal_addr:
         prefix = model_prefix(list(regs) + list(literal_addr))
+        prefixed = [n for n in regs if prefix and n.startswith(prefix + "_")]
+        if not prefixed:
+            # Feature-phone headers (MT6327 etc.) define no named registers at
+            # all, only field addresses plus unrelated chip constants (e.g.
+            # PMIC6327_E1_VERSION 0x01). Keep the field table, not the junk.
+            regs = {}
+            prefixed = []
         literal_fields = {}
         for base, addr in literal_addr.items():
             fd = field_defs.get(base, {})
@@ -1334,14 +1341,20 @@ def main():
                 lsb = (mask & -mask).bit_length() - 1
                 shift = lsb
                 mask = mask >> lsb
+            else:
+                lsb = (mask & -mask).bit_length() - 1
+                if lsb and lsb == shift:
+                    # Positioned mask (feature-phone style): FIELD_MASK is
+                    # already shifted to its bit position.
+                    mask = mask >> lsb
             literal_fields.setdefault(addr, {})[table_field_name(base, prefix)] = {
                 "mask": mask,
                 "shift": shift,
                 "access": "?",
             }
         addr_to_name = {}
-        for rname, raddr in regs.items():
-            addr_to_name.setdefault(raddr, rname)
+        for rname in (prefixed or list(regs)):
+            addr_to_name.setdefault(regs[rname], rname)
         for addr, flds in literal_fields.items():
             if addr in addr_to_name:
                 target = access_map.setdefault(addr_to_name[addr], {})
