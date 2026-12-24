@@ -1,0 +1,5 @@
+{
+  "REG_0x003A": "E1/E2 ECO placement of the VUSB/VBT group (dcl_pmic6326.c picks 0x3D instead when pmic6326_eco_version >= PMIC6326_ECO_3_VERSION).",
+  "REG_0x003D": "ECO3+ placement of the VUSB/VBT group (selected at runtime by pmic6326_eco_version).",
+  "REG_0x0051.VCORE2_DVFS_0_ECO3": "Vendor header gives MASK 0x4 with SHIFT 15, outside the 8-bit register (kal_uint8 shadow array) - likely a header typo; bit position needs care."
+}
