@@ -1338,6 +1338,43 @@ def format_fields(fields):
     return out
 
 
+# Optional per-PMIC descriptions: data/<pmic>/descriptions.json
+#   { "REG_NAME": "register note",
+#     "REG_NAME.FIELD_NAME": "field note" }
+# Notes that cannot be derived from the register tables (revision/chip-id
+# restrictions, vendor quirks, ...) can be stored here and are merged into
+# the generated JSON.
+def load_descriptions(hw_path, register_map):
+    path = os.path.join(os.path.dirname(os.path.abspath(hw_path)), "descriptions.json")
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            notes = json.load(fh)
+    except (OSError, ValueError):
+        return
+    if not isinstance(notes, dict):
+        return
+    regs = register_map.get("registers", {})
+    for key, text in notes.items():
+        if not isinstance(text, str):
+            continue
+        if "." in key:
+            reg_name, field_name = key.split(".", 1)
+            reg = regs.get(reg_name)
+            if not reg:
+                continue
+            field = reg.get("fields", {}).get(field_name)
+            if field is None:
+                continue
+            field["description"] = text
+        else:
+            reg = regs.get(key)
+            if reg is None:
+                continue
+            reg["description"] = text
+
+
 def build_register_map(regs, access_map, renames, orphans, banks=None, bits_hint=None):
     registers = {}
     used_names = set()
@@ -1518,6 +1555,7 @@ def main():
         regs, access_map, renames, orphans, banks, bits_hint = regarray
 
     register_map = build_register_map(regs, access_map, renames, orphans, banks, bits_hint)
+    load_descriptions(hw_path, register_map)
 
     print(json.dumps(register_map, indent=2))
 

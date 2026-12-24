@@ -146,7 +146,19 @@ def generate_html_for_register(reg_name, reg_info, bits=16):
     if bank is not None:
         addr_text += f" (BANK{bank})"
     reg_desc = f"<span class='reg-addr'>{addr_text}</span>"
-    # optionally add description if available (none in JSON)
+    reg_note = reg_info.get('description')
+    if reg_note:
+        reg_desc += f"<div class='reg-note'>{html.escape(reg_note)}</div>"
+    field_notes = []
+    for fname, finfo in fields.items():
+        note = finfo.get('description')
+        if note:
+            field_notes.append(
+                f"<li><code>{html.escape(fname)}</code>: {html.escape(note)}</li>"
+            )
+    notes_block = (
+        f"<ul class='field-notes'>{''.join(field_notes)}</ul>" if field_notes else ""
+    )
     title = f"""
     <div class="register-title" id="reg-{html.escape(reg_name)}">
         <a href="#reg-{html.escape(reg_name)}"><h3>{html.escape(reg_name)}</h3></a>
@@ -162,6 +174,7 @@ def generate_html_for_register(reg_name, reg_info, bits=16):
             {type_row}
             {reset_row}
         </table>
+        {notes_block}
     </div>
     """
     return table

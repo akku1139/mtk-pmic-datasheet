@@ -38,6 +38,27 @@ h1 {
   margin-bottom: 10px;
 }
 
+.reg-note {
+  margin-top: 4px;
+  padding: 4px 8px;
+  border-left: 3px solid #e67e22;
+  background: #fef5e7;
+  color: #333;
+  font-size: 0.95em;
+}
+
+.field-notes {
+  margin: 8px 0 0 0;
+  padding-left: 18px;
+  font-size: 0.85em;
+  color: #444;
+}
+
+.field-notes code {
+  font-family: monospace;
+  color: #2980b9;
+}
+
 table.bitfield-table {
   border-collapse: collapse;
   width: 100%;
