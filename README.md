@@ -138,6 +138,13 @@ void upmu_set_rg_vbat_cv_vth(U32 val)
 - **MT8512 / MT8519** audio SoCs: PMIC is **MT6395**, but only a sparse
   mainline-style regulator driver is public (13 defines) — no full register
   table.
+- **MTMIPS** (MediaTek MIPS SoCs = Ralink-derived Wi-Fi/IoT parts:
+  RT2880/RT3050/RT3883, MT7620/MT7621/MT7628/MT7688; mainline
+  `drivers/clk/ralink/clk-mtmips.c` and `arch/mips/boot/dts/ralink`): the
+  mainline kernel, OpenWrt/mediatek SDK u-boots and Padavan trees only carry
+  clock/reset/ethernet/wifi code — there is no PMIC/upmu register table
+  (power is fixed supplies + clock gating). MT7623/MT7622 are ARM SoCs and
+  use the MT6323 PMIC (`mt6323.dtsi`), which is already covered.
 - **MT5565** and feature-phone MT62xx baseband SoCs (MT6225/6235/…): no
   public register-level PMU sources found (firmware dumps / SDK `.cmp`
   metadata only).
