@@ -145,8 +145,12 @@ void upmu_set_rg_vbat_cv_vth(U32 val)
   by the old profile-table generation.
 - Sparse / non-publishable: MT6335 is a generic legacy label (real parts
   MT6355/56/58); mt6366 / mt6390 / mt6391 headers are sparse; MT6375 has
-  only charger/gauge drivers; mt6311 / mt6362 / mt6380 regulator drivers
-  carry no field tables.
+  only charger/gauge drivers; mt6311 / mt6316 / mt6362 / mt6380 regulator
+  drivers carry no field tables. MT6338 (`include/linux/mfd/mt6338-private.h`
+  in the NothingOS 5.15 / xiaomi kernels) lists ~3171 register addresses but
+  no bit-field masks (the "MASK" hits are register names such as
+  `TOP_INT_MASK_CON0`). MT6681 / MT6685 are audio codec / audio clock
+  devices (large audio register tables, not PMICs).
 - Vendor header quirks are kept byte-for-byte; where noticed they are
   flagged with `descriptions.json` (e.g. MT6326 above).
 
