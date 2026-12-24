@@ -846,11 +846,139 @@ def discover_c_files(c_path):
 _PMU_PROFILE_TABLE_RE = re.compile(
     r"upmu_(\w+?)_profile_entry\s+upmu_\1_profile\s*\[\s*\]\s*=\s*\{"
 )
+# ---------------------------------------------------------------------------
+# Feature-phone PMIC "register array" style (MT6326):
+#   dcl_pmic6326.c keeps a shadow array pmic6326_reg[0xNN]; fields are
+#   updated via "pmic6326_reg[0xNN] &= ~(FIELD_MASK << FIELD_SHIFT)" /
+#   "|= (...)" (read-modify-write) and read back via
+#   "if (pmic6326_reg[0xNN] & (FIELD_MASK << FIELD_SHIFT))". Mask/shift pairs
+#   come from dcl_pmic6326_hw.h (width masks + lsb shift, occasionally a
+#   positioned mask). The array index may be a variable (reg_addr) selected
+#   per chip ECO version, so every candidate address receives the field.
+#   Registers carry no names -> REG_0xNNNN.
+# ---------------------------------------------------------------------------
+
+_REGARRAY_CALL_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*)_reg_(?:read|write)\s*\(")
+_NUMBER_RE = r"(?:0[xX][0-9A-Fa-f]+|\d+)"
+
+
+def parse_regarray_style(macros, field_defs, c_texts):
+    """Feature-phone register-array style. Returns (regs, access_map, renames,
+    orphans, banks) or None when the sources are not this generation."""
+    scan = strip_if0_blocks(strip_c_comments("\n".join(c_texts)))
+    counts = {}
+    for m in _REGARRAY_CALL_RE.finditer(scan):
+        p = m.group(1)
+        counts[p] = counts.get(p, 0) + 1
+    candidates = [
+        p for p in counts
+        if re.search(r"\b" + re.escape(p) + r"_reg\s*\[", scan)
+    ]
+    if not candidates:
+        return None
+    prefix = max(candidates, key=lambda p: counts[p])
+
+    def resolve_indices(expr, pos):
+        expr = expr.strip()
+        if re.fullmatch(_NUMBER_RE, expr):
+            return [int(expr, 0)]
+        start = scan.rfind("\n}", 0, pos)
+        end = scan.find("\n}", pos)
+        region = scan[max(0, start): (end if end != -1 else len(scan))]
+        vals = []
+        pat = r"\b" + re.escape(expr) + r"\b\s*=\s*(" + _NUMBER_RE + r")"
+        for mm in re.finditer(pat, region):
+            v = int(mm.group(1), 0)
+            if v not in vals:
+                vals.append(v)
+        return vals
+
+    pairs = {}  # (address, field_base) -> [reads, writes]
+
+    def add(addr, fbase, reads, writes):
+        entry = pairs.get((addr, fbase))
+        if entry is None:
+            pairs[(addr, fbase)] = [reads, writes]
+        else:
+            entry[0] = entry[0] or reads
+            entry[1] = entry[1] or writes
+
+    arr_re = re.compile(r"\b" + re.escape(prefix) + r"_reg\s*\[([^\]]+)\]")
+    for m in arr_re.finditer(scan):
+        stmt_start = max(
+            scan.rfind(";", 0, m.start()),
+            scan.rfind("{", 0, m.start()),
+            scan.rfind("}", 0, m.start()),
+        )
+        stmt_end = scan.find(";", m.end())
+        stmt = scan[stmt_start + 1: stmt_end if stmt_end != -1 else m.end() + 160]
+        masks = _MASK_TOKEN_RE.findall(stmt)
+        if not masks:
+            continue
+        addrs = resolve_indices(m.group(1), m.start())
+        if not addrs:
+            continue
+        rmw = ("&=" in stmt) or ("|=" in stmt)
+        reads = rmw or ("&" in stmt)
+        writes = rmw
+        for tok in masks:
+            fbase = tok[: -len(MASK_SUFFIX)]
+            for a in addrs:
+                add(a, fbase, reads, writes)
+
+    # Direct masked writes: <prefix>_reg_write(0xNN, (FIELD_MASK << SHIFT)).
+    write_re = re.compile(
+        r"\b" + re.escape(prefix) + r"_reg_write\s*\(\s*([^,]+?)\s*,([^;]*?)\)\s*;"
+    )
+    for m in write_re.finditer(scan):
+        masks = _MASK_TOKEN_RE.findall(m.group(2))
+        if not masks:
+            continue
+        for a in resolve_indices(m.group(1), m.start()):
+            for tok in masks:
+                add(a, tok[: -len(MASK_SUFFIX)], False, True)
+
+    if not pairs:
+        return None
+
+    regs = {}
+    access_map = {}
+    for (addr, fbase), (reads, writes) in pairs.items():
+        info = field_defs.get(fbase)
+        mask = info.get("mask") if info else None
+        shift = info.get("shift") if info else None
+        if mask is None:
+            try:
+                mask = safe_eval(fbase + MASK_SUFFIX, macros)
+            except EvalError:
+                mask = None
+        if not isinstance(mask, int) or mask <= 0:
+            continue
+        if shift is None:
+            shift = (mask & -mask).bit_length() - 1
+        elif shift:
+            lsb = (mask & -mask).bit_length() - 1
+            if lsb == shift:
+                mask = mask >> lsb
+        name = "REG_0x%04X" % addr
+        if name not in regs:
+            regs[name] = addr
+        access_map.setdefault(name, {})[fbase] = {
+            "mask": mask,
+            "shift": shift,
+            "access": ("read" if reads else "") + ("write" if writes else ""),
+        }
+    if not regs:
+        return None
+    # dcl_pmic6326_reg[] is a kal_uint8 array: 8-bit hardware registers.
+    return regs, access_map, {}, [], None, 8
+
+
 _PMU_DRV_CALL_RE = re.compile(
     r"\bPMU_DRV_(ReadReg16|ReadReg32|WriteReg16|WriteReg32"
     r"|SetData16|SetData32|SetBits16|ClearBits16)\s*\("
 )
-_MASK_TOKEN_RE = re.compile(r"\b([A-Za-z_]\w*)_MASK\b")
+_MASK_TOKEN_RE = re.compile(r"\b([A-Za-z_]\w*_MASK)\b")
 _CON_COMMENT_RE = re.compile(r"\b([A-Z][A-Z0-9_]*?)_CON(\d+)\b")
 
 
@@ -1210,7 +1338,7 @@ def format_fields(fields):
     return out
 
 
-def build_register_map(regs, access_map, renames, orphans, banks=None):
+def build_register_map(regs, access_map, renames, orphans, banks=None, bits_hint=None):
     registers = {}
     used_names = set()
 
@@ -1260,7 +1388,10 @@ def build_register_map(regs, access_map, renames, orphans, banks=None):
                 max_msb = max(max_msb, shift + mask.bit_length() - 1)
 
     # Byte-addressed banked PMICs (mt6329) are 8-bit; the classic PMICs are 16-bit.
-    bits = 8 if (odd_addresses and max_msb < 8) else 16
+    if bits_hint:
+        bits = bits_hint
+    else:
+        bits = 8 if (odd_addresses and max_msb < 8) else 16
 
     result = {
         "registers": registers,
@@ -1380,7 +1511,13 @@ def main():
     if profile is not None:
         regs, access_map, renames, orphans, banks = profile
 
-    register_map = build_register_map(regs, access_map, renames, orphans, banks)
+    # Feature-phone register-array generation (MT6326).
+    bits_hint = None
+    regarray = parse_regarray_style(macros, field_defs, c_texts)
+    if regarray is not None:
+        regs, access_map, renames, orphans, banks, bits_hint = regarray
+
+    register_map = build_register_map(regs, access_map, renames, orphans, banks, bits_hint)
 
     print(json.dumps(register_map, indent=2))
 
