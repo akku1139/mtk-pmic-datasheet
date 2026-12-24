@@ -832,6 +832,371 @@ def discover_c_files(c_path):
     return files
 
 
+# ---------------------------------------------------------------------------
+# Old PMU "profile table" style (MT6573 generation, pre-MT6577):
+#   upmu_hw.h defines block-relative registers as <NAME>_OFFSET and fields as
+#   positioned <FIELD>_MASK / <FIELD>_SHIFT pairs (shift == lsb of the mask).
+#   The resource profile tables (pmu6573.c) carry the CON0 base address of
+#   every instance (VA28_CON0, VCORE_CON0, ...); upmu_common.c touches
+#   "p_upmu_entry->addr + <OFFSET>" through PMU_DRV_* helpers (SetData16 is a
+#   read-modify-write, ReadReg16 a read, WriteReg16 a write).
+#   Absolute register address = instance base + offset.
+# ---------------------------------------------------------------------------
+
+_PMU_PROFILE_TABLE_RE = re.compile(
+    r"upmu_(\w+?)_profile_entry\s+upmu_\1_profile\s*\[\s*\]\s*=\s*\{"
+)
+_PMU_DRV_CALL_RE = re.compile(
+    r"\bPMU_DRV_(ReadReg16|ReadReg32|WriteReg16|WriteReg32"
+    r"|SetData16|SetData32|SetBits16|ClearBits16)\s*\("
+)
+_MASK_TOKEN_RE = re.compile(r"\b([A-Za-z_]\w*)_MASK\b")
+_CON_COMMENT_RE = re.compile(r"\b([A-Z][A-Z0-9_]*?)_CON(\d+)\b")
+
+
+def strip_if0_blocks(text):
+    """Remove preprocessor-disabled `#if 0 ... #endif` regions (nesting aware)."""
+    out = []
+    depth = 0
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if re.match(r"#\s*if\s+0\b", stripped):
+            depth += 1
+            continue
+        if depth:
+            if re.match(r"#\s*if", stripped):
+                depth += 1
+            elif re.match(r"#\s*endif", stripped):
+                depth -= 1
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def match_brace(text, open_index):
+    """Index of the '}' matching the '{' at open_index (quote aware) or -1."""
+    depth = 0
+    quote = None
+    i = open_index
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def split_brace_groups(text):
+    """Contents of the top-level {...} groups of a C initialiser body."""
+    groups = []
+    depth = 0
+    current = []
+    quote = None
+    for ch in text:
+        if quote:
+            if ch == quote:
+                quote = None
+            if depth:
+                current.append(ch)
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            if depth:
+                current.append(ch)
+            continue
+        if ch == "{":
+            if depth == 0:
+                current = []
+            else:
+                current.append(ch)
+            depth += 1
+        elif ch == "}":
+            if depth == 0:
+                continue
+            depth -= 1
+            if depth == 0:
+                groups.append("".join(current))
+            else:
+                current.append(ch)
+        elif depth:
+            current.append(ch)
+    return groups
+
+
+def first_field_of_entry(text):
+    """First top-level comma-separated item (the base address) of an entry."""
+    depth = 0
+    quote = None
+    out = []
+    for ch in text:
+        if quote:
+            if ch == quote:
+                quote = None
+            out.append(ch)
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            continue
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+
+def header_mask_scopes(header_texts):
+    """Map mask base name -> (entry_stem, con_index) when the header labels the
+    section with a concrete register (e.g. `// PMUA_CON0`, `// PMIC_OC_CON1`),
+    else None meaning a generic bit shared by every instance of the block."""
+    scopes = {}
+    current = None
+    for text in header_texts:
+        for line in text.split("\n"):
+            stripped = line.strip()
+            dm = re.match(r"#\s*define\s+([A-Za-z_]\w*)\b", stripped)
+            if dm:
+                if dm.group(1).endswith(MASK_SUFFIX):
+                    scopes[dm.group(1)[: -len(MASK_SUFFIX)]] = current
+                continue
+            cm = re.search(r"//.*", stripped)
+            if not cm:
+                continue
+            comment = cm.group(0)
+            if "_XXX" in comment:
+                current = None
+                continue
+            m = _CON_COMMENT_RE.search(comment)
+            if m:
+                current = (m.group(1), int(m.group(2)))
+    return scopes
+
+
+def parse_pmu_profile_style(hw_texts, macros, field_defs, c_texts):
+    """Old PMU profile-table style. Returns (regs, access_map, renames,
+    orphans, banks) or None when the sources are not this generation."""
+    scan = strip_if0_blocks(strip_c_comments("\n".join(c_texts)))
+    if not _PMU_DRV_CALL_RE.search(scan):
+        return None
+
+    # 1. Instance tables: family -> [(CON0 base name, base address)].
+    families = {}
+    for m in _PMU_PROFILE_TABLE_RE.finditer(scan):
+        fam = m.group(1)
+        close = match_brace(scan, m.end() - 1)
+        if close == -1:
+            continue
+        entries = []
+        for group in split_brace_groups(scan[m.end(): close]):
+            base_expr = first_field_of_entry(group)
+            if not base_expr:
+                continue
+            try:
+                addr = safe_eval(base_expr, macros)
+            except EvalError:
+                continue
+            if not isinstance(addr, int):
+                continue
+            words = re.findall(r"[A-Za-z_]\w*", base_expr)
+            base_name = words[-1] if words else "ENTRY%d" % len(entries)
+            entries.append((base_name, addr))
+        if entries and fam not in families:
+            families[fam] = entries
+    if not families:
+        return None
+
+    # 2. Block-relative register offsets (<NAME>_OFFSET).
+    offsets = {}
+    for name, raw in macros.items():
+        if not name.endswith(OFFSET_SUFFIX):
+            continue
+        try:
+            val = safe_eval(raw, macros)
+        except EvalError:
+            continue
+        if isinstance(val, int):
+            offsets[name[: -len(OFFSET_SUFFIX)]] = val
+    if not offsets:
+        return None
+
+    scopes = header_mask_scopes(hw_texts)
+
+    def field_layout(mask_token):
+        base = mask_token[: -len(MASK_SUFFIX)] if mask_token.endswith(MASK_SUFFIX) else mask_token
+        info = field_defs.get(base)
+        raw = info.get("mask") if info else None
+        if raw is None:
+            try:
+                raw = safe_eval(mask_token, macros)
+            except EvalError:
+                raw = None
+        if not isinstance(raw, int) or raw <= 0:
+            return None
+        # Masks in this generation are positioned: normalize to width + lsb.
+        lsb = (raw & -raw).bit_length() - 1
+        return base, raw >> lsb, lsb
+
+    # 3. Accessor calls: family from the enclosing function's profile pointer,
+    #    offset from "p_upmu_entry->addr + <OFFSET>".
+    used = []     # (fam, offset_key, field_base, mask, shift, reads, writes)
+    direct = []   # (addr, field_base, mask, shift, reads, writes)
+    for m in _PMU_DRV_CALL_RE.finditer(scan):
+        fname = m.group(1)
+        open_idx = scan.find("(", m.start())
+        close = find_matching_paren(scan, open_idx)
+        if close == -1:
+            continue
+        args = split_top_level_args(scan[open_idx + 1: close])
+        if not args:
+            continue
+        is_read = fname.startswith("Read")
+        is_rmw = fname.startswith(("SetData", "SetBits", "ClearBits"))
+        reads = is_read or is_rmw
+        writes = (not is_read) or is_rmw
+
+        masks = []
+        if is_read:
+            window = scan[close: close + 300]
+            window = re.split(r"\bPMU_DRV_|\n\}", window, maxsplit=1)[0]
+            masks = _MASK_TOKEN_RE.findall(window)
+        else:
+            for arg in args[1:]:
+                masks += _MASK_TOKEN_RE.findall(arg)
+            masks = list(dict.fromkeys(masks))
+        if not masks:
+            continue
+
+        func_start = scan.rfind("\n}", 0, m.start())
+        fams = re.findall(r"&upmu_(\w+)_profile\s*\[", scan[func_start: m.start()])
+        fam = fams[-1] if fams else None
+        off_match = re.search(r"([A-Z0-9_]+)_OFFSET\b", args[0])
+        off_key = off_match.group(1) if off_match else None
+
+        if (
+            fam is None
+            or off_key is None
+            or fam not in families
+            or off_key not in offsets
+        ):
+            # Direct address access (literal or macro, e.g. 0xF702FE88).
+            try:
+                addr = safe_eval(args[0], macros)
+            except EvalError:
+                continue
+            if not isinstance(addr, int):
+                continue
+            for tok in masks:
+                lay = field_layout(tok)
+                if lay is not None:
+                    direct.append((addr,) + lay + (reads, writes))
+            continue
+
+        for tok in masks:
+            lay = field_layout(tok)
+            if lay is not None:
+                used.append((fam, off_key) + lay + (reads, writes))
+
+    if not used and not direct:
+        return None
+
+    # Per-family offset prefix, so register names follow the header convention
+    # (LDO_CON<n> -> <stem>_CON<n>, BUCK_BOOST_CON<n> -> PMIC_BB_CON<n>, ...).
+    offs_by_fam = {}
+    for fam, off_key, *_rest in used:
+        offs_by_fam.setdefault(fam, set()).add(off_key)
+
+    def family_prefix(fam):
+        keys = sorted(offs_by_fam.get(fam, ()))
+        if not keys:
+            return ""
+        common = os.path.commonprefix(keys)
+        cut = common.rfind("_")
+        return common[: cut + 1] if cut != -1 else ""
+
+    entries_by_stem = {}
+    scoped_stems = set()
+    for fam, entries in families.items():
+        table = {}
+        for base_name, addr in entries:
+            stem = re.sub(r"_CON\d+$", "", base_name)
+            table.setdefault(stem, (base_name, addr))
+        entries_by_stem[fam] = table
+    for sc in scopes.values():
+        if sc:
+            scoped_stems.add(sc[0])
+
+    regs = {}
+    raw_fields = {}
+
+    def add_field(reg_name, addr, fbase, mask, shift, reads, writes):
+        if reg_name not in regs:
+            regs[reg_name] = addr
+        info = raw_fields.setdefault(reg_name, {}).get(fbase)
+        if info is None:
+            raw_fields[reg_name][fbase] = {
+                "mask": mask,
+                "shift": shift,
+                "reads": reads,
+                "writes": writes,
+            }
+        else:
+            info["reads"] = info["reads"] or reads
+            info["writes"] = info["writes"] or writes
+
+    for fam, off_key, fbase, mask, shift, reads, writes in used:
+        sc = scopes.get(fbase)
+        scoped_entry = sc[0] if (sc and sc[0] in entries_by_stem.get(fam, {})) else None
+        prefix = family_prefix(fam)
+        suffix = off_key[len(prefix):] if prefix and off_key.startswith(prefix) else off_key
+        off_val = offsets[off_key]
+        for stem, (base_name, base_addr) in entries_by_stem[fam].items():
+            if scoped_entry is not None:
+                if stem != scoped_entry:
+                    continue
+            elif stem in scoped_stems:
+                # Instance whose bits are fully described by concrete register
+                # sections (e.g. the PMUA analog-test block); not a generic copy.
+                continue
+            if off_val == 0 and suffix == "CON0" and base_name.endswith("_CON0"):
+                reg_name = base_name
+            else:
+                reg_name = "%s_%s" % (stem, suffix)
+            add_field(reg_name, base_addr + off_val, fbase, mask, shift, reads, writes)
+
+    for addr, fbase, mask, shift, reads, writes in direct:
+        add_field("REG_0x%04X" % addr, addr, fbase, mask, shift, reads, writes)
+
+    access_map = {}
+    for reg_name, fields in raw_fields.items():
+        out = {}
+        for fbase, info in fields.items():
+            access = ("read" if info["reads"] else "") + ("write" if info["writes"] else "")
+            out[fbase] = {
+                "mask": info["mask"],
+                "shift": info["shift"],
+                "access": access,
+            }
+        access_map[reg_name] = out
+
+    return regs, access_map, {}, [], None
+
+
 def format_fields(fields):
     out = {}
     for name, info in fields.items():
@@ -986,6 +1351,21 @@ def main():
                 synth = ("%s_REG_0x%04X" % (prefix, addr)) if prefix else ("REG_0x%04X" % addr)
                 access_map.setdefault(synth, {}).update(flds)
                 orphans.append((synth, addr, None))
+
+    # Old PMU profile-table generation (MT6573, pre-MT6577): instance bases in
+    # the resource profile tables, block-relative offsets in upmu_hw.h.
+    hw_texts = []
+    for path in sorted(
+        glob.glob(os.path.join(os.path.dirname(os.path.abspath(hw_path)), "*.h"))
+    ):
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                hw_texts.append(fh.read())
+        except OSError:
+            continue
+    profile = parse_pmu_profile_style(hw_texts, macros, field_defs, c_texts)
+    if profile is not None:
+        regs, access_map, renames, orphans, banks = profile
 
     register_map = build_register_map(regs, access_map, renames, orphans, banks)
 
